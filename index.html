@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drug Track – Phase 1 Drive test</title>
+<style>
+body{margin:0;font:16px/1.45 system-ui,-apple-system,Roboto,sans-serif;background:#f5f6f7;color:#1f2328}
+header{background:#0f6e56;color:#fff;padding:12px 14px;font-weight:700}
+main{max-width:640px;margin:0 auto;padding:12px}
+.card{background:#fff;border:1px solid #d8dce0;border-radius:12px;padding:14px;margin-bottom:12px}
+h2{font-size:18px;margin:0 0 8px}
+button{display:block;width:100%;font:inherit;font-weight:600;padding:12px;margin:8px 0;border-radius:10px;border:1px solid #0f6e56;background:#fff;color:#0f6e56;min-height:48px}
+button.primary{background:#0f6e56;color:#fff}
+button:disabled{opacity:.45}
+input{width:100%;font:inherit;padding:11px;border:1px solid #d8dce0;border-radius:9px;box-sizing:border-box;min-height:48px}
+.muted{color:#5f6670;font-size:14px}
+.res{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid #eef0f2;font-size:15px}
+.pass{color:#0f6e56;font-weight:700}.fail{color:#b42318;font-weight:700}.wait{color:#5f6670}
+#log{white-space:pre-wrap;font:12px/1.4 Consolas,monospace;background:#1f2328;color:#d8f5ea;padding:10px;border-radius:10px;max-height:260px;overflow:auto}
+.who{font-weight:700}
+</style>
+</head>
+<body>
+<header>Drug Track – Phase 1: Google Drive sharing test</header>
+<main>
+  <div class="card">
+    <h2>1. Sign in</h2>
+    <p class="muted">Signed in as: <span id="who" class="who">not signed in</span></p>
+    <button class="primary" id="btnSignIn">Sign in with Google</button>
+    <button id="btnSignOut">Sign out / switch account</button>
+  </div>
+
+  <div class="card">
+    <h2>2. Owner steps (Owner phone)</h2>
+    <button id="btnA">A. Create test folder and Owner file</button>
+    <label class="muted">Staff Gmail address<input id="staffEmail" type="email" inputmode="email" autocapitalize="none" placeholder="staff.member@gmail.com"></label>
+    <button id="btnB">B. Share folder with this staff email</button>
+    <button id="btnD">D. Owner: list folder and read every file</button>
+  </div>
+
+  <div class="card">
+    <h2>3. Staff steps (Staff phone)</h2>
+    <button id="btnC1">C1. Choose the shared folder (Google Picker)</button>
+    <button id="btnC2">C2. Staff: list folder and read Owner file</button>
+    <button id="btnC3">C3. Staff: create own file in the folder</button>
+    <button id="btnC4">C4. Staff: list folder again (sees own file?)</button>
+  </div>
+
+  <div class="card">
+    <h2>4. Same-account check (any phone)</h2>
+    <p class="muted">For the fallback "Shared Account" mode. Do this on two phones signed in to the SAME Gmail.</p>
+    <button id="btnE1">E1. Create a device file in my own test folder</button>
+    <button id="btnE2">E2. List my test folder and read every file</button>
+  </div>
+
+  <div class="card">
+    <h2>Results</h2>
+    <div id="results"></div>
+    <button id="btnCopy">Copy results and log</button>
+    <button id="btnReset">Reset this phone's test data</button>
+  </div>
+
+  <div class="card"><h2>Log</h2><div id="log"></div></div>
+</main>
+
+<script src="config.js"></script>
+<script>
+'use strict';
+const C = window.PT_CONFIG;
+const SCOPES = 'openid email profile https://www.googleapis.com/auth/drive.file';
+const API = 'https://www.googleapis.com/drive/v3';
+const UP = 'https://www.googleapis.com/upload/drive/v3';
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const TESTS = {
+  A: 'A. Owner creates folder + file',
+  B: 'B. Owner shares folder with staff',
+  C1: 'C1. Staff picks shared folder',
+  C2: 'C2. Staff reads Owner file',
+  C3: 'C3. Staff creates file in folder',
+  C4: 'C4. Staff lists folder incl. own file',
+  D: 'D. Owner reads Staff file',
+  E: 'E. Same account, 2 devices, reads both files'
+};
+let token = null, tokenClient = null, me = '', pickerReady = false;
+const $ = (id) => document.getElementById(id);
+const store = { get: (k) => localStorage.getItem('ptt_' + k), set: (k, v) => localStorage.setItem('ptt_' + k, v) };
+const deviceId = store.get('device') || (() => { const d = 'dev-' + Math.random().toString(36).slice(2, 8); store.set('device', d); return d; })();
+
+function log(msg) { const t = new Date().toLocaleTimeString('en-GB'); $('log').textContent += `[${t}] ${msg}\n`; $('log').scrollTop = 1e9; }
+function result(k, ok, note) {
+  const r = JSON.parse(store.get('results') || '{}'); r[k] = { ok, note: note || '', who: me, when: new Date().toISOString() };
+  store.set('results', JSON.stringify(r)); showResults();
+}
+function showResults() {
+  const r = JSON.parse(store.get('results') || '{}');
+  $('results').innerHTML = Object.entries(TESTS).map(([k, label]) => {
+    const x = r[k]; const cls = !x ? 'wait' : x.ok ? 'pass' : 'fail';
+    return `<div class="res"><span>${label}</span><span class="${cls}">${!x ? 'not run' : x.ok ? 'PASS' : 'FAIL'}</span></div>`;
+  }).join('');
+}
+
+// ---------- Google sign-in ----------
+function configOk() {
+  if (!C || /PASTE_/.test(C.CLIENT_ID + C.API_KEY + C.APP_ID)) { log('ERROR: config.js still has PASTE_ values. See the guide, Part 7.'); alert('Fill in config.js first (see the guide).'); return false; }
+  return true;
+}
+function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.async = true; s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src)); document.head.appendChild(s); }); }
+async function initGoogle() {
+  await loadScript('https://accounts.google.com/gsi/client');
+  tokenClient = google.accounts.oauth2.initTokenClient({ client_id: C.CLIENT_ID, scope: SCOPES, callback: () => {} });
+  await loadScript('https://apis.google.com/js/api.js');
+  await new Promise((res) => gapi.load('picker', res));
+  pickerReady = true;
+  log('Google libraries loaded.');
+}
+function signIn(prompt) {
+  return new Promise((resolve, reject) => {
+    tokenClient.callback = async (resp) => {
+      if (resp.error) { log('Sign-in error: ' + resp.error); return reject(resp); }
+      token = resp.access_token;
+      const granted = resp.scope || '';
+      if (!granted.includes('drive.file')) log('WARNING: Drive permission was not granted. Sign in again and tick the Drive box.');
+      try { const u = await (await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + token } })).json(); me = (u.email || '').toLowerCase(); } catch { me = '(unknown)'; }
+      $('who').textContent = me; log('Signed in as ' + me);
+      resolve();
+    };
+    tokenClient.requestAccessToken({ prompt });
+  });
+}
+async function need() { if (!token) await signIn(''); }
+
+// ---------- Drive helpers ----------
+async function drive(path, opts = {}, base = API) {
+  const r = await fetch(base + path, { ...opts, headers: { Authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
+  const text = await r.text(); let body; try { body = JSON.parse(text); } catch { body = text; }
+  if (!r.ok) { const msg = body?.error?.message || text; throw new Error(`${r.status} ${msg}`); }
+  return body;
+}
+async function createFolder(name) {
+  return drive('/files?fields=id,name', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, mimeType: FOLDER_MIME }) });
+}
+async function createJsonFile(folderId, name, data) {
+  const boundary = 'pt' + Date.now();
+  const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [folderId], mimeType: 'application/json' })}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(data)}\r\n--${boundary}--`;
+  return drive('/files?uploadType=multipart&fields=id,name', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body }, UP);
+}
+async function listFolder(folderId) {
+  const q = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
+  const r = await drive(`/files?q=${q}&fields=files(id,name,owners(emailAddress),modifiedTime)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true`);
+  return r.files || [];
+}
+async function readFile(id) { return drive(`/files/${id}?alt=media`); }
+async function listAndRead(folderId) {
+  const files = await listFolder(folderId);
+  log(`Folder lists ${files.length} file(s).`);
+  const out = [];
+  for (const f of files) {
+    try { const d = await readFile(f.id); log(`  READ OK: ${f.name} (owner ${f.owners?.[0]?.emailAddress || '?'}) -> written by ${d.writtenBy}`); out.push({ f, d, ok: true }); }
+    catch (e) { log(`  READ FAILED: ${f.name}: ${e.message}`); out.push({ f, ok: false }); }
+  }
+  return out;
+}
+function guard(fn) { return async () => { if (!configOk()) return; try { await need(); await fn(); } catch (e) { log('ERROR: ' + e.message); } }; }
+
+// ---------- Tests ----------
+$('btnSignIn').onclick = async () => { if (!configOk()) return; try { await signIn('select_account consent'); } catch {} };
+$('btnSignOut').onclick = () => { if (token) google.accounts.oauth2.revoke(token, () => {}); token = null; me = ''; $('who').textContent = 'not signed in'; log('Signed out.'); };
+
+$('btnA').onclick = guard(async () => {
+  try {
+    const folder = await createFolder('Drug Track Test Folder ' + new Date().toISOString().slice(0, 16).replace('T', ' '));
+    store.set('ownerFolder', folder.id); log('Folder created: ' + folder.name + ' (' + folder.id + ')');
+    const f = await createJsonFile(folder.id, `owner-${deviceId}.json`, { writtenBy: me, role: 'Owner', at: new Date().toISOString() });
+    log('Owner file created: ' + f.name); result('A', true);
+  } catch (e) { result('A', false, e.message); throw e; }
+});
+$('btnB').onclick = guard(async () => {
+  const email = $('staffEmail').value.trim().toLowerCase(); const fid = store.get('ownerFolder');
+  if (!fid) return log('Run step A first on this phone.');
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return log('Enter a valid staff Gmail address.');
+  try {
+    await drive(`/files/${fid}/permissions?sendNotificationEmail=true&emailMessage=${encodeURIComponent('Drug Track test: please open the test page and run the Staff steps.')}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'writer', type: 'user', emailAddress: email }) });
+    log('Folder shared with ' + email + ' as editor.'); result('B', true);
+  } catch (e) { result('B', false, e.message); throw e; }
+});
+$('btnC1').onclick = guard(async () => {
+  if (!pickerReady) return log('Picker not loaded yet. Wait a moment and try again.');
+  const shared = new google.picker.DocsView(google.picker.ViewId.FOLDERS).setSelectFolderEnabled(true).setIncludeFolders(true).setOwnedByMe(false).setMimeTypes(FOLDER_MIME);
+  const mine = new google.picker.DocsView(google.picker.ViewId.FOLDERS).setSelectFolderEnabled(true).setIncludeFolders(true).setMimeTypes(FOLDER_MIME);
+  const picker = new google.picker.PickerBuilder()
+    .setTitle('Choose the shared "Drug Track Test Folder"')
+    .addView(shared).addView(mine)
+    .setOAuthToken(token).setDeveloperKey(C.API_KEY).setAppId(C.APP_ID)
+    .setCallback((data) => {
+      if (data.action === google.picker.Action.PICKED) {
+        const d = data.docs[0]; store.set('staffFolder', d.id); log('Picked folder: ' + d.name + ' (' + d.id + ')'); result('C1', true);
+      } else if (data.action === google.picker.Action.CANCEL) log('Picker cancelled.');
+    }).build();
+  picker.setVisible(true);
+});
+$('btnC2').onclick = guard(async () => {
+  const fid = store.get('staffFolder'); if (!fid) return log('Run C1 first.');
+  try {
+    const res = await listAndRead(fid);
+    const ownerOk = res.some((x) => x.ok && x.d?.role === 'Owner');
+    result('C2', ownerOk, ownerOk ? '' : (res.length ? 'Owner file listed but not readable' : 'Folder appears empty to staff'));
+  } catch (e) { result('C2', false, e.message); throw e; }
+});
+$('btnC3').onclick = guard(async () => {
+  const fid = store.get('staffFolder'); if (!fid) return log('Run C1 first.');
+  try { const f = await createJsonFile(fid, `staff-${deviceId}.json`, { writtenBy: me, role: 'Staff', at: new Date().toISOString() }); log('Staff file created: ' + f.name); result('C3', true); }
+  catch (e) { result('C3', false, e.message); throw e; }
+});
+$('btnC4').onclick = guard(async () => {
+  const fid = store.get('staffFolder'); if (!fid) return log('Run C1 first.');
+  try { const res = await listAndRead(fid); const ok = res.some((x) => x.ok && x.d?.role === 'Staff'); result('C4', ok, ok ? '' : 'Own file not visible'); }
+  catch (e) { result('C4', false, e.message); throw e; }
+});
+$('btnD').onclick = guard(async () => {
+  const fid = store.get('ownerFolder'); if (!fid) return log('Run step A first on this phone.');
+  try {
+    const res = await listAndRead(fid);
+    const staffOk = res.some((x) => x.ok && x.d?.role === 'Staff');
+    result('D', staffOk, staffOk ? '' : (res.some((x) => /staff-/.test(x.f.name)) ? 'Staff file listed but not readable' : 'Staff file not visible to Owner'));
+  } catch (e) { result('D', false, e.message); throw e; }
+});
+
+// Same-account check: find or create "Drug Track Same-Account Test" made by this app.
+async function sameFolder() {
+  const q = encodeURIComponent(`name='Drug Track Same-Account Test' and mimeType='${FOLDER_MIME}' and trashed=false`);
+  const r = await drive(`/files?q=${q}&fields=files(id,name)`);
+  if (r.files && r.files.length) return r.files[0].id;
+  return (await createFolder('Drug Track Same-Account Test')).id;
+}
+$('btnE1').onclick = guard(async () => { const fid = await sameFolder(); const f = await createJsonFile(fid, `device-${deviceId}.json`, { writtenBy: me, role: 'Device ' + deviceId, at: new Date().toISOString() }); log('Device file created: ' + f.name); });
+$('btnE2').onclick = guard(async () => {
+  try {
+    const fid = await sameFolder(); const res = await listAndRead(fid);
+    const devices = new Set(res.filter((x) => x.ok).map((x) => x.d.role));
+    const ok = devices.size >= 2;
+    result('E', ok, ok ? '' : `Only ${devices.size} device file(s) readable. Run E1 on the second phone first.`);
+  } catch (e) { result('E', false, e.message); throw e; }
+});
+
+$('btnCopy').onclick = async () => {
+  const r = JSON.parse(store.get('results') || '{}');
+  const txt = 'Drug Track Phase 1 results (' + me + ', ' + deviceId + ')\n' + Object.entries(TESTS).map(([k, l]) => `${l}: ${!r[k] ? 'not run' : (r[k].ok ? 'PASS' : 'FAIL') + (r[k].note ? ' – ' + r[k].note : '')}`).join('\n') + '\n\nLOG\n' + $('log').textContent;
+  try { await navigator.clipboard.writeText(txt); alert('Copied. Paste it into WhatsApp or your chat with Claude.'); } catch { prompt('Copy this text:', txt); }
+};
+$('btnReset').onclick = () => { if (confirm('Clear this phone\'s test results and saved folder IDs? (Drive files are not deleted.)')) { ['results', 'ownerFolder', 'staffFolder'].forEach((k) => localStorage.removeItem('ptt_' + k)); showResults(); log('Reset.'); } };
+
+showResults();
+log('Device ID: ' + deviceId);
+initGoogle().catch((e) => log('ERROR loading Google: ' + e.message + '. Check internet.'));
+</script>
+</body>
+</html>
